@@ -1,0 +1,502 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Čtečka tabulky 3×3</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --text:#1d2330; --muted:#667085; --line:#d9dde5; --accent:#1f5fbf; --ok:#14532d; --bad:#b42318; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171d; --card:#1d222b; --text:#e8ebf0; --muted:#98a2b3; --line:#323a47; --accent:#6ea2f5; --ok:#7ee2a0; --bad:#ff8a80; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:560px; margin:0 auto; padding:1rem; }
+  h1 { font-size:1.35rem; margin:.2rem 0 .6rem; }
+  .muted { color:var(--muted); font-size:.92rem; }
+  button, .tlacitko { display:inline-block; padding:.65rem 1.1rem; font:inherit; color:#fff; background:var(--accent); border:0; border-radius:10px; cursor:pointer; }
+  button.sedy { background:transparent; color:var(--accent); border:1px solid var(--line); }
+  .radek { display:flex; gap:.6rem; flex-wrap:wrap; margin:.8rem 0; }
+  #okno { position:relative; width:100%; background:#000; border-radius:12px; overflow:hidden; }
+  #video { display:block; width:100%; max-height:70vh; object-fit:cover; }
+  #ramecek { position:absolute; left:50%; top:50%; width:58%; aspect-ratio:1; transform:translate(-50%,-50%);
+             border:3px dashed rgba(255,255,255,.85); border-radius:6px; pointer-events:none; }
+  #stav { min-height:1.6em; margin:.6rem 0; font-weight:600; }
+  .soubor { display:block; margin-top:.4rem; }
+  .soubor input { display:block; margin-top:.3rem; max-width:100%; }
+  #vysledek { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:1rem; margin-top:1rem; }
+  #kod { font:700 1.8rem/1.2 ui-monospace,Consolas,monospace; letter-spacing:.12em; margin-bottom:.6rem; }
+  #mrizka { border-collapse:collapse; margin:.4rem 0 .8rem; }
+  #mrizka td { width:3.2rem; height:3.2rem; text-align:center; border:2px solid var(--text); font:700 1.6rem ui-monospace,Consolas,monospace; }
+  #mrizka td.nejisty { color:var(--bad); background:rgba(180,35,24,.12); }
+  #mrizka td small { display:block; font:400 .6rem system-ui; color:var(--muted); }
+  canvas#ladeni { width:180px; height:180px; border:1px solid var(--line); image-rendering:pixelated; }
+  .varovani { color:var(--bad); font-weight:600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Čtečka tabulky 3×3</h1>
+  <p class="muted">Namiřte kameru na tabulku z dálky asi 15–20 cm, aby zabrala třetinu až polovinu záběru.
+  Fotka se neukládá ani neodesílá, zpracuje se jen v tomto zařízení.</p>
+
+  <div id="okno" hidden>
+    <video id="video" playsinline muted autoplay></video>
+    <div id="ramecek"></div>
+  </div>
+  <div id="stav" aria-live="polite"></div>
+
+  <div class="radek">
+    <button id="start" type="button">Spustit kameru</button>
+    <button id="stop" class="sedy" type="button" hidden>Zastavit</button>
+  </div>
+
+  <label class="soubor muted">Nebo zkuste fotku (na telefonu nabídne i vyfocení):
+    <input type="file" id="soubor" accept="image/*">
+  </label>
+
+  <section id="vysledek" hidden>
+    <div id="kod"></div>
+    <table id="mrizka"></table>
+    <div id="upozorneni" class="varovani"></div>
+    <p class="muted">Co aplikace vidí po narovnání tabulky:</p>
+    <canvas id="ladeni" width="360" height="360"></canvas>
+  </section>
+</main>
+
+<script>
+"use strict";
+
+/* =====================  NASTAVENÍ (upravte podle svého štítku)  ===================== */
+const PISMENA = "AEHKMTXY";     // povolená písmena v 1. řádku
+const CISLICE = "234579";       // povolené číslice ve zbylých řádcích
+const POTVRDIT = 3;             // kolikrát po sobě musí vyjít stejný výsledek (živá kamera)
+const MAX_VZDALENOST = 0.45;    // čím nižší, tím přísnější shoda znaku (0 = shodné)
+const MIN_ROZDIL = 0.12;        // jak moc musí být nejlepší znak lepší než druhý nejlepší
+const FONTY = 'Arial, "Helvetica Neue", Helvetica, "Liberation Sans", FreeSans, Roboto, "Noto Sans", "DejaVu Sans", sans-serif';
+
+/* =====================  KONSTANTY ZPRACOVÁNÍ  ===================== */
+const N = 360;          // velikost narovnané tabulky v pixelech
+const C = N / 3;        // velikost jedné buňky
+const M = 10;           // okraj buňky, který se ořízne (kvůli čarám tabulky)
+const G = 24;           // velikost mřížky pro porovnání znaků
+const L = 20;           // velikost znaku v této mřížce
+
+const $ = (id) => document.getElementById(id);
+const video = $("video"), stavEl = $("stav");
+const plnaPlatno = document.createElement("canvas");
+const malePlatno = document.createElement("canvas");
+
+/* =====================  OBRAZOVÉ POMOCNÉ FUNKCE  ===================== */
+
+// Prahování podle okolí (zvládne nerovnoměrné světlo). Vrací 1 = tmavý pixel.
+function adaptivni(gray, w, h, okno, offset) {
+  const W = w + 1, I = new Float64Array(W * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let radek = 0;
+    for (let x = 0; x < w; x++) {
+      radek += gray[y * w + x];
+      I[(y + 1) * W + x + 1] = I[y * W + x + 1] + radek;
+    }
+  }
+  const r = okno >> 1, out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
+      const s = I[y1 * W + x1] - I[y0 * W + x1] - I[y1 * W + x0] + I[y0 * W + x0];
+      out[y * w + x] = gray[y * w + x] < s / ((x1 - x0) * (y1 - y0)) - offset ? 1 : 0;
+    }
+  }
+  return out;
+}
+
+// Rozšíření tmavých oblastí o 1 pixel (zacelí drobné mezery v čarách).
+function dilatace(b, w, h) {
+  const t = new Uint8Array(w * h), o = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    t[i] = (b[i] || (x > 0 && b[i - 1]) || (x < w - 1 && b[i + 1])) ? 1 : 0;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    o[i] = (t[i] || (y > 0 && t[i - w]) || (y < h - 1 && t[i + w])) ? 1 : 0;
+  }
+  return o;
+}
+
+// Souvislé tmavé oblasti (8 sousedů). Pro každou: obdélník, plochu, krajní body.
+function komponenty(b, w, h, ulozPixely) {
+  const videno = new Uint8Array(w * h), zasobnik = new Int32Array(w * h), out = [];
+  for (let s = 0; s < w * h; s++) {
+    if (!b[s] || videno[s]) continue;
+    let sp = 0; zasobnik[sp++] = s; videno[s] = 1;
+    const k = { area: 0, x0: 1e9, x1: -1, y0: 1e9, y1: -1, dotyka: false,
+                pix: ulozPixely ? [] : null, tl: null, tr: null, br: null, bl: null };
+    let minS = 1e18, maxS = -1e18, minD = 1e18, maxD = -1e18;
+    while (sp) {
+      const p = zasobnik[--sp], x = p % w, y = (p - x) / w;
+      k.area++;
+      if (x < k.x0) k.x0 = x; if (x > k.x1) k.x1 = x;
+      if (y < k.y0) k.y0 = y; if (y > k.y1) k.y1 = y;
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) k.dotyka = true;
+      const S = x + y, D = x - y;
+      if (S < minS) { minS = S; k.tl = [x, y]; }
+      if (S > maxS) { maxS = S; k.br = [x, y]; }
+      if (D > maxD) { maxD = D; k.tr = [x, y]; }
+      if (D < minD) { minD = D; k.bl = [x, y]; }
+      if (k.pix) k.pix.push(p);
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy; if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx; if (nx < 0 || nx >= w) continue;
+          const q = ny * w + nx;
+          if (b[q] && !videno[q]) { videno[q] = 1; zasobnik[sp++] = q; }
+        }
+      }
+    }
+    out.push(k);
+  }
+  return out;
+}
+
+// Otočení čtvercového pole o 90° po směru hodin.
+function otoc90(a, n) {
+  const o = new Uint8Array(n * n);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) o[x * n + (n - 1 - y)] = a[y * n + x];
+  return o;
+}
+
+/* =====================  HLEDÁNÍ A NAROVNÁNÍ TABULKY  ===================== */
+
+// Najde v obraze tabulku (velký čtvercový útvar z čar) a vrátí její čtyři rohy.
+function najdiTabulku(sw, sh) {
+  const sc = Math.min(1, 800 / Math.max(sw, sh));
+  const w = Math.round(sw * sc), h = Math.round(sh * sc);
+  malePlatno.width = w; malePlatno.height = h;
+  const ctx = malePlatno.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(plnaPlatno, 0, 0, w, h);
+  const d = ctx.getImageData(0, 0, w, h).data, gray = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) gray[i] = 0.299 * d[4 * i] + 0.587 * d[4 * i + 1] + 0.114 * d[4 * i + 2];
+  let okno = Math.round(Math.min(w, h) / 12); if (okno % 2 === 0) okno++;
+  const bin = dilatace(adaptivni(gray, w, h, okno, 12), w, h);
+  const kandidati = [];
+  for (const k of komponenty(bin, w, h, false)) {
+    const bw = k.x1 - k.x0 + 1, bh = k.y1 - k.y0 + 1;
+    if (Math.min(bw, bh) < 0.1 * Math.min(w, h)) continue;      // příliš malé
+    const pomer = bw / bh; if (pomer < 0.6 || pomer > 1.7) continue; // není zhruba čtverec
+    const vypln = k.area / (bw * bh); if (vypln < 0.07 || vypln > 0.65) continue; // není mřížka
+    if (k.dotyka) continue;                                      // tabulka je useknutá okrajem
+    kandidati.push({ plocha: bw * bh, rohy: [k.tl, k.tr, k.br, k.bl].map(p => [p[0] / sc, p[1] / sc]) });
+  }
+  // zkusíme nejvýš pět největších kandidátů (další se ověřují mřížkou)
+  return kandidati.sort((a, b) => b.plocha - a.plocha).slice(0, 5).map(k => k.rohy);
+}
+
+// Řešení soustavy rovnic (Gaussova eliminace).
+function gauss(A, b) {
+  const n = b.length;
+  for (let i = 0; i < n; i++) {
+    let m = i;
+    for (let r = i + 1; r < n; r++) if (Math.abs(A[r][i]) > Math.abs(A[m][i])) m = r;
+    [A[i], A[m]] = [A[m], A[i]]; [b[i], b[m]] = [b[m], b[i]];
+    for (let r = i + 1; r < n; r++) {
+      const f = A[r][i] / A[i][i];
+      for (let c = i; c < n; c++) A[r][c] -= f * A[i][c];
+      b[r] -= f * b[i];
+    }
+  }
+  const x = new Array(n).fill(0);
+  for (let i = n - 1; i >= 0; i--) {
+    let s = b[i];
+    for (let c = i + 1; c < n; c++) s -= A[i][c] * x[c];
+    x[i] = s / A[i][i];
+  }
+  return x;
+}
+
+// Narovná tabulku (perspektivní transformace) do čtverce N × N, ve stupních šedi.
+function narovnej(data, w, h, rohy) {
+  const dst = [[0, 0], [N, 0], [N, N], [0, N]], A = [], b = [];
+  for (let i = 0; i < 4; i++) {
+    const [u, v] = dst[i], [x, y] = rohy[i];
+    A.push([u, v, 1, 0, 0, 0, -u * x, -v * x]); b.push(x);
+    A.push([0, 0, 0, u, v, 1, -u * y, -v * y]); b.push(y);
+  }
+  const H = gauss(A, b), out = new Uint8Array(N * N);
+  const sed = (x, y) => {
+    x = Math.min(w - 1, Math.max(0, x)); y = Math.min(h - 1, Math.max(0, y));
+    const x0 = Math.floor(x), y0 = Math.floor(y), x1 = Math.min(w - 1, x0 + 1), y1 = Math.min(h - 1, y0 + 1);
+    const fx = x - x0, fy = y - y0;
+    const g = (xx, yy) => { const i = 4 * (yy * w + xx); return 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]; };
+    return (g(x0, y0) * (1 - fx) + g(x1, y0) * fx) * (1 - fy) + (g(x0, y1) * (1 - fx) + g(x1, y1) * fx) * fy;
+  };
+  for (let v = 0; v < N; v++) for (let u = 0; u < N; u++) {
+    const du = u + 0.5, dv = v + 0.5, den = H[6] * du + H[7] * dv + 1;
+    out[v * N + u] = sed((H[0] * du + H[1] * dv + H[2]) / den - 0.5, (H[3] * du + H[4] * dv + H[5]) / den - 0.5);
+  }
+  return out;
+}
+
+// Kontrola, že narovnaný obraz opravdu obsahuje mřížku 3×3 (vnitřní čáry jsou tmavé).
+function overMrizku(bin) {
+  let dobre = 0;
+  for (const pos of [C, 2 * C]) for (const svisle of [true, false]) {
+    let tmavych = 0, celkem = 0;
+    for (let t = Math.round(0.1 * N); t <= Math.round(0.9 * N); t += 3) {
+      celkem++;
+      for (let o = -10; o <= 10; o++) {
+        const u = svisle ? pos + o : t, v = svisle ? t : pos + o;
+        if (bin[v * N + u]) { tmavych++; break; }
+      }
+    }
+    if (tmavych / celkem >= 0.7) dobre++;
+  }
+  return dobre >= 3;
+}
+
+/* =====================  ROZPOZNÁNÍ ZNAKŮ (porovnání se šablonami)  ===================== */
+
+// Z černobílého výřezu znaku (mask, šířka bw, výška bh) udělá "otisk" pro porovnání.
+function priznak(mask, bw, bh) {
+  // Znak roztáhneme na celý čtverec L × L (šířka i výška zvlášť). Díky tomu nevadí,
+  // že je písmo na štítku užší nebo širší než písmo v telefonu.
+  const sx = L / bw, sy = L / bh, tw = L, th = L;
+  const ox = (G - tw) >> 1, oy = (G - th) >> 1, v = new Float32Array(G * G);
+  for (let ty = 0; ty < th; ty++) for (let tx = 0; tx < tw; tx++) {
+    const x0 = Math.floor(tx / sx), x1 = Math.min(bw, Math.max(x0 + 1, Math.ceil((tx + 1) / sx)));
+    const y0 = Math.floor(ty / sy), y1 = Math.min(bh, Math.max(y0 + 1, Math.ceil((ty + 1) / sy)));
+    let sum = 0, n = 0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { sum += mask[y * bw + x]; n++; }
+    v[(oy + ty) * G + ox + tx] = sum / n;
+  }
+  // lehké rozmazání (odolnost proti posunutí o pixel)
+  const r = new Float32Array(G * G);
+  for (let y = 0; y < G; y++) for (let x = 0; x < G; x++) {
+    let sum = 0, n = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const xx = x + dx, yy = y + dy;
+      if (xx >= 0 && xx < G && yy >= 0 && yy < G) { sum += v[yy * G + xx]; n++; }
+    }
+    r[y * G + x] = sum / n;
+  }
+  let mean = 0; for (const a of r) mean += a; mean /= r.length;
+  let norm = 0; for (let i = 0; i < r.length; i++) { r[i] -= mean; norm += r[i] * r[i]; }
+  norm = Math.sqrt(norm) || 1;
+  for (let i = 0; i < r.length; i++) r[i] /= norm;
+  return r;
+}
+
+const vzdalenost = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return 1 - s; };
+
+// Šablony: každý povolený znak vykreslíme písmem z tohoto zařízení ve třech tloušťkách.
+const sablony = {};
+function vytvorSablony() {
+  const c = document.createElement("canvas"); c.width = c.height = 160;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  for (const znak of new Set(PISMENA + CISLICE)) {
+    sablony[znak] = [];
+    for (const varianta of ["normal", "tucne", "tence"]) {
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, 160, 160);
+      ctx.font = "bold 100px " + FONTY; ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
+      ctx.fillStyle = "#000"; ctx.strokeStyle = "#000"; ctx.lineJoin = "round";
+      if (varianta === "tucne") { ctx.lineWidth = 6; ctx.strokeText(znak, 80, 120); }
+      ctx.fillText(znak, 80, 120);
+      if (varianta === "tence") { ctx.strokeStyle = "#fff"; ctx.lineWidth = 5; ctx.strokeText(znak, 80, 120); }
+      const d = ctx.getImageData(0, 0, 160, 160).data, m = new Uint8Array(160 * 160);
+      let x0 = 999, x1 = -1, y0 = 999, y1 = -1;
+      for (let y = 0; y < 160; y++) for (let x = 0; x < 160; x++) {
+        if (d[4 * (y * 160 + x)] < 128) {
+          m[y * 160 + x] = 1;
+          if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        }
+      }
+      const bw = x1 - x0 + 1, bh = y1 - y0 + 1, vyrez = new Uint8Array(bw * bh);
+      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) vyrez[y * bw + x] = m[(y0 + y) * 160 + x0 + x];
+      sablony[znak].push(priznak(vyrez, bw, bh));
+    }
+  }
+}
+
+// Přečte jednu buňku (řádek r, sloupec c) z černobílého narovnaného obrazu.
+function prectiBunku(bin, r, c, sada) {
+  const sz = C - 2 * M, sub = new Uint8Array(sz * sz);
+  for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) sub[y * sz + x] = bin[(r * C + M + y) * N + c * C + M + x];
+  // zahodíme zbytky čar tabulky (dotýkají se okraje výřezu a jsou tenké nebo táhnou se přes celý výřez)
+  let casti = komponenty(sub, sz, sz, true).filter(k => {
+    const bw = k.x1 - k.x0 + 1, bh = k.y1 - k.y0 + 1;
+    const zbytekCary = k.dotyka && (Math.min(bw, bh) <= 0.12 * sz || bw >= 0.9 * sz || bh >= 0.9 * sz);
+    return !zbytekCary && k.area >= 40;
+  });
+  // a drobný šum: necháme jen části, které jsou aspoň trochu velké proti největší části
+  const nejvetsi = Math.max(0, ...casti.map(k => k.area));
+  casti = casti.filter(k => k.area >= 0.15 * nejvetsi);
+  if (!casti.length) return { znak: null, d1: 9, d2: 9 };
+  let x0 = 1e9, x1 = -1, y0 = 1e9, y1 = -1;
+  for (const k of casti) { x0 = Math.min(x0, k.x0); x1 = Math.max(x1, k.x1); y0 = Math.min(y0, k.y0); y1 = Math.max(y1, k.y1); }
+  const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+  if (bh < 0.25 * sz) return { znak: null, d1: 9, d2: 9 };
+  const mask = new Uint8Array(bw * bh);
+  for (const k of casti) for (const p of k.pix) { const x = p % sz, y = (p - x) / sz; mask[(y - y0) * bw + x - x0] = 1; }
+  const v = priznak(mask, bw, bh);
+  let d1 = 9, z1 = null, d2 = 9;
+  for (const znak of sada) {
+    let d = 9; for (const s of sablony[znak]) d = Math.min(d, vzdalenost(v, s));
+    if (d < d1) { d2 = d1; d1 = d; z1 = znak; } else if (d < d2) d2 = d;
+  }
+  return { znak: z1, d1, d2 };
+}
+
+/* =====================  CELÝ POSTUP  ===================== */
+
+// zdroj = video nebo obrázek. Vrací { ok, duvod, text, bunky, ladeni }.
+function zpracuj(zdroj, sw, sh) {
+  const sc = Math.min(1, 2000 / Math.max(sw, sh));
+  const w = Math.round(sw * sc), h = Math.round(sh * sc);
+  plnaPlatno.width = w; plnaPlatno.height = h;
+  const ctx = plnaPlatno.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(zdroj, 0, 0, w, h);
+
+  const kandidati = najdiTabulku(w, h);
+  if (!kandidati.length) return { ok: false, duvod: "Tabulku nevidím. Přibližte se a držte telefon rovně nad papírem." };
+
+  const data = ctx.getImageData(0, 0, w, h).data;
+  let bin0 = null;
+  for (const rohy of kandidati) {
+    const gray = narovnej(data, w, h, rohy);
+    const b = adaptivni(gray, N, N, 61, 14);
+    if (overMrizku(b)) { bin0 = b; break; }
+  }
+  if (!bin0) return { ok: false, duvod: "Našel jsem útvar, ale nevypadá jako tabulka 3×3." };
+
+  // Tabulka může být otočená o 0°, 90°, 180° nebo 270°. Zkusíme všechny a vybereme tu,
+  // kde první řádek vychází jako písmena a zbytek jako číslice.
+  const pokusy = [];
+  let bin = bin0;
+  for (let k = 0; k < 4; k++) {
+    const bunky = []; let soucet = 0;
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+      const b = prectiBunku(bin, r, c, r === 0 ? PISMENA : CISLICE);
+      b.rozdil = b.d2 < 9 ? (b.d2 - b.d1) / b.d2 : 0;
+      b.jiste = b.znak !== null && b.d1 <= MAX_VZDALENOST && b.rozdil >= MIN_ROZDIL;
+      soucet += Math.min(b.d1, 1.5);
+      bunky.push(b);
+    }
+    pokusy.push({ k, bunky, soucet, bin });
+    bin = otoc90(bin, N);
+  }
+  pokusy.sort((a, b) => a.soucet - b.soucet);
+  const nej = pokusy[0], druhy = pokusy[1];
+  const jednoznacna = nej.soucet < 0.8 * druhy.soucet;
+  const jiste = nej.bunky.every(b => b.jiste) && jednoznacna;
+  const text = nej.bunky.map(b => b.znak || "?").join("");
+  return {
+    ok: jiste, text, bunky: nej.bunky, ladeni: nej.bin,
+    duvod: jiste ? "" : (jednoznacna ? "Některé znaky nejsou jisté. Zkuste lepší světlo nebo ostřejší záběr."
+                                      : "Nepoznal jsem, jak je tabulka otočená."),
+  };
+}
+
+/* =====================  ZOBRAZENÍ  ===================== */
+
+function stav(t) { stavEl.textContent = t; }
+
+function ukazVysledek(r) {
+  $("vysledek").hidden = false;
+  $("kod").textContent = r.text.slice(0, 3) + " " + r.text.slice(3, 6) + " " + r.text.slice(6, 9);
+  const t = $("mrizka"); t.innerHTML = "";
+  for (let i = 0; i < 3; i++) {
+    const tr = t.insertRow();
+    for (let j = 0; j < 3; j++) {
+      const b = r.bunky[i * 3 + j], td = tr.insertCell();
+      td.textContent = b.znak || "?";
+      if (!b.jiste) td.className = "nejisty";
+      const m = document.createElement("small");
+      m.textContent = b.znak ? Math.round(Math.max(0, Math.min(1, b.rozdil)) * 100) + " %" : "–";
+      td.appendChild(m);
+    }
+  }
+  $("upozorneni").textContent = r.ok ? "" : r.duvod;
+  const pl = $("ladeni"), cx = pl.getContext("2d"), img = cx.createImageData(N, N);
+  for (let i = 0; i < N * N; i++) { const v = r.ladeni[i] ? 0 : 255; img.data.set([v, v, v, 255], 4 * i); }
+  cx.putImageData(img, 0, 0);
+}
+
+/* =====================  ŽIVÁ KAMERA  ===================== */
+
+let proud = null, bezi = false, posledniText = "", shoda = 0;
+
+async function spustKameru() {
+  $("vysledek").hidden = true;
+  try {
+    proud = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+  } catch (e) {
+    stav("Kameru se nepodařilo spustit. Povolte přístup ke kameře (stránka musí běžet přes HTTPS).");
+    return;
+  }
+  video.srcObject = proud;
+  await video.play();
+  try { await proud.getVideoTracks()[0].applyConstraints({ advanced: [{ focusMode: "continuous" }] }); } catch (e) {}
+  $("okno").hidden = false; $("stop").hidden = false; $("start").hidden = true;
+  bezi = true; posledniText = ""; shoda = 0;
+  stav("Hledám tabulku…");
+  smycka();
+}
+
+function zastavKameru() {
+  bezi = false;
+  if (proud) proud.getTracks().forEach(t => t.stop());
+  proud = null; video.srcObject = null;
+  $("okno").hidden = true; $("stop").hidden = true; $("start").hidden = false; $("start").textContent = "Spustit kameru";
+}
+
+function smycka() {
+  if (!bezi) return;
+  if (video.videoWidth) {
+    try {
+      const r = zpracuj(video, video.videoWidth, video.videoHeight);
+      if (r.ok) {
+        if (r.text === posledniText) shoda++; else { posledniText = r.text; shoda = 1; }
+        stav("Čtu " + r.text.slice(0, 3) + " " + r.text.slice(3, 6) + " " + r.text.slice(6) + " (" + shoda + "/" + POTVRDIT + ")");
+        if (shoda >= POTVRDIT) { zastavKameru(); stav("Hotovo."); ukazVysledek(r); $("start").textContent = "Číst znovu"; return; }
+      } else {
+        posledniText = ""; shoda = 0; stav(r.duvod);
+      }
+    } catch (e) { stav("Chyba při zpracování: " + e.message); }
+  }
+  setTimeout(smycka, 350);
+}
+
+/* =====================  FOTKA ZE SOUBORU  ===================== */
+
+function nactiObrazek(soubor) {
+  return new Promise((ok, chyba) => {
+    const url = URL.createObjectURL(soubor), img = new Image();
+    img.onload = () => ok({ img, url });
+    img.onerror = () => chyba(new Error("Obrázek se nepodařilo načíst."));
+    img.src = url;
+  });
+}
+
+$("soubor").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  zastavKameru();
+  try {
+    const { img, url } = await nactiObrazek(f);
+    const r = zpracuj(img, img.naturalWidth, img.naturalHeight);
+    URL.revokeObjectURL(url);
+    if (r.text) { ukazVysledek(r); stav(r.ok ? "Hotovo." : r.duvod); }
+    else { $("vysledek").hidden = true; stav(r.duvod); }
+  } catch (err) { stav(err.message); }
+  e.target.value = "";
+});
+
+$("start").addEventListener("click", spustKameru);
+$("stop").addEventListener("click", () => { zastavKameru(); stav(""); });
+
+vytvorSablony();
+window.__ctecka = { zpracuj, PISMENA, CISLICE };   // pro ladění v konzoli
+</script>
+</body>
+</html>
